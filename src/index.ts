@@ -27,6 +27,7 @@ import { ErrorType } from './types.js';
 import { checkDenoAvailable, getDenoVersion, getDenoInstallMessage } from './executors/deno-checker.js';
 import { HealthCheckServer } from './core/server/health-check.js';
 import { VERSION } from './version.js';
+import { getProcessManager } from './services/process-manager.js';
 import type { MCPExecutionResult } from './types.js';
 import { detectMCPConfigLocation, getToolDisplayName } from './cli/config-location-detector.js';
 
@@ -777,6 +778,16 @@ Returns:
       // Phase 4: Disconnect MCP clients (with 2s SIGTERM grace period)
       console.error('Phase 4: Disconnecting MCP clients...');
       await this.mcpClientPool.disconnect();
+
+      // Phase 5: Final cleanup - kill any remaining tracked processes
+      // This catches orphan processes that weren't cleaned up properly
+      console.error('Phase 5: Final process cleanup...');
+      const processManager = getProcessManager();
+      const aliveCount = processManager.getAliveCount();
+      if (aliveCount > 0) {
+        console.error(`  Killing ${aliveCount} remaining processes...`);
+        await processManager.killAll({ gracePeriodMs: 2000 });
+      }
 
       const elapsed = Date.now() - shutdownStart;
       console.error(`✓ Graceful shutdown completed in ${elapsed}ms`);

@@ -15,6 +15,7 @@ import { MCPProxyServer } from '../core/server/mcp-proxy-server.js';
 import { StreamingProxy } from '../core/middleware/streaming-proxy.js';
 import { SamplingBridgeServer } from '../core/server/sampling-bridge-server.js';
 import { getBridgeHostname } from '../utils/docker-detection.js';
+import { getProcessManager } from '../services/process-manager.js';
 import type { ExecutionResult, SandboxOptions, SamplingConfig } from '../types.js';
 import type { MCPClientPool } from '../mcp/client-pool.js';
 
@@ -534,7 +535,15 @@ await import('file://${userCodeFile}');
     // Spawn Deno process
     const denoProcess = spawn(getDenoPath(), denoArgs, {
       stdio: ['pipe', 'pipe', 'pipe'],
+      // Create new process group on Unix for proper tree killing
+      detached: process.platform !== 'win32',
     });
+
+    // Track process for proper cleanup (fixes orphan process issue on Windows)
+    const processManager = getProcessManager();
+    if (denoProcess.pid) {
+      processManager.track(denoProcess.pid, 'deno-sandbox', denoProcess);
+    }
 
     // Write code to stdin
     denoProcess.stdin.write(wrappedCode);
@@ -635,9 +644,15 @@ await import('file://${userCodeFile}');
         });
       }),
       new Promise<ExecutionResult>((resolve) => {
-        timeoutHandle = setTimeout(() => {
-          // Use SIGKILL (uncatchable) instead of SIGTERM
-          denoProcess.kill('SIGKILL');
+        timeoutHandle = setTimeout(async () => {
+          // Use ProcessManager for proper cross-platform process tree killing
+          // This fixes orphan processes on Windows where SIGKILL doesn't kill children
+          if (denoProcess.pid) {
+            await processManager.kill(denoProcess.pid, { force: true });
+          } else {
+            // Fallback to direct kill if PID not available
+            denoProcess.kill('SIGKILL');
+          }
 
           // Broadcast timeout to streaming clients
           if (streamingProxy) {
