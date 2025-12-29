@@ -12,7 +12,8 @@ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { EventEmitter } from 'events';
 import * as fs from 'fs/promises';
 import { getPoolConfig } from '../config/loader.js';
-import { isValidMCPToolName, normalizeError, isErrnoException } from '../utils/utils.js';
+import { isValidMCPToolName, normalizeError } from '../utils/utils.js';
+import { getProcessManager } from '../services/process-manager.js';
 import type { MCPConfig, MCPServerConfig, ToolInfo, ProcessInfo, StdioServerConfig, HttpServerConfig } from '../types.js';
 import { isStdioConfig, isHttpConfig } from '../types.js';
 import type { IToolSchemaProvider, CachedToolSchema } from '../types.js';
@@ -282,12 +283,14 @@ export class MCPClientPool implements IToolSchemaProvider {
     // Connect to server
     await client.connect(transport);
 
-    // Track process for cleanup
+    // Track process for cleanup (both in internal map and ProcessManager)
     if (transport.pid) {
       this.processes.set(serverName, {
         pid: transport.pid,
         serverName,
       });
+      // Also track in ProcessManager for proper cross-platform cleanup
+      getProcessManager().track(transport.pid, `mcp-server-${serverName}`);
     }
 
     // Store client
@@ -698,7 +701,9 @@ export class MCPClientPool implements IToolSchemaProvider {
   /**
    * Disconnect all clients and kill child processes
    *
-   * Graceful shutdown: SIGTERM → wait 2s → SIGKILL
+   * Uses ProcessManager for proper cross-platform process tree killing:
+   * - Windows: taskkill /F /T /PID (kills entire process tree)
+   * - Unix: SIGTERM to process group, then SIGKILL if needed
    */
   async disconnect(): Promise<void> {
     // Close MCP clients
@@ -714,39 +719,18 @@ export class MCPClientPool implements IToolSchemaProvider {
 
     await Promise.all(disconnections);
 
-    // Kill child processes (STDIO servers only)
+    // Kill child processes using ProcessManager (proper cross-platform cleanup)
+    const processManager = getProcessManager();
     const processCleanup = Array.from(this.processes.values()).map(
       async (processInfo) => {
+        const { pid, serverName } = processInfo;
         try {
-          const { pid, serverName } = processInfo;
-
-          // Try graceful shutdown (SIGTERM)
-          try {
-            process.kill(pid, 'SIGTERM');
-            console.error(`✓ Sent SIGTERM to ${serverName} (PID ${pid})`);
-
-            // Wait 2 seconds for graceful shutdown
-            await new Promise((resolve) => setTimeout(resolve, 2000));
-
-            // Check if process still exists
-            try {
-              process.kill(pid, 0); // Signal 0 checks existence
-              // Process still alive, force kill
-              process.kill(pid, 'SIGKILL');
-              console.error(`⚠️  Force killed ${serverName} (PID ${pid}) with SIGKILL`);
-            } catch {
-              // Process already exited
-              console.error(`✓ ${serverName} (PID ${pid}) exited gracefully`);
-            }
-          } catch (error) {
-            // Process might already be dead, safe to ignore ESRCH (No such process)
-            // TYPE-001 fix: Use isErrnoException type guard instead of unsafe cast
-            if (!isErrnoException(error) || error.code !== 'ESRCH') {
-              console.error(`Error killing ${serverName} (PID ${pid}):`, error);
-            }
-          }
+          // Use ProcessManager for graceful shutdown with 2s grace period
+          // This handles Windows properly (taskkill /F /T) and Unix (SIGTERM → SIGKILL)
+          await processManager.kill(pid, { gracePeriodMs: 2000 });
+          console.error(`✓ ${serverName} (PID ${pid}) terminated successfully`);
         } catch (error) {
-          console.error('Error during process cleanup:', error);
+          console.error(`Error killing ${serverName} (PID ${pid}):`, error);
         }
       }
     );

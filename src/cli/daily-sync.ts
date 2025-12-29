@@ -351,8 +351,9 @@ export class DailySyncService {
    * @returns CLIToolSchema Tool schema compatible with WrapperGenerator
    */
   private convertToCLIToolSchema(discoveryTool: DiscoveryToolSchema): CLIToolSchema {
-    // Extract inputSchema as object, defaulting to empty if not present
-    const params = discoveryTool.inputSchema || {};
+    // Extract parameters as object, defaulting to empty if not present
+    // Note: ToolSchema uses 'parameters' field, not 'inputSchema'
+    const params = discoveryTool.parameters || {};
 
     // Type guard: Check if params has properties and required fields
     const hasProperties = typeof params === 'object' && params !== null && 'properties' in params;

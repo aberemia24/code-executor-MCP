@@ -13,6 +13,7 @@ import { getPythonPath } from '../config/loader.js';
 import { sanitizeOutput, truncateOutput, formatDuration, normalizeError } from '../utils/utils.js';
 import { MCPProxyServer } from '../core/server/mcp-proxy-server.js';
 import { StreamingProxy } from '../core/middleware/streaming-proxy.js';
+import { getProcessManager } from '../services/process-manager.js';
 import type { ExecutionResult, SandboxOptions } from '../types.js';
 import type { MCPClientPool } from '../mcp/client-pool.js';
 
@@ -141,6 +142,8 @@ export async function executePythonInSandbox(
     const pythonProcess = spawn(getPythonPath(), pythonArgs, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {}, // SECURITY: Clear environment to prevent secret leakage (VULN-003)
+      // Create new process group on Unix for proper tree killing
+      detached: process.platform !== 'win32',
       // Python doesn't have fine-grained permissions like Deno
       // Security is enforced by:
       // 1. Code pattern validation (security.ts)
@@ -148,6 +151,12 @@ export async function executePythonInSandbox(
       // 3. File system access is limited to temp directory
       // 4. Network access is limited to localhost (MCP proxy)
     });
+
+    // Track process for proper cleanup (fixes orphan process issue on Windows)
+    const processManager = getProcessManager();
+    if (pythonProcess.pid) {
+      processManager.track(pythonProcess.pid, 'python-executor', pythonProcess);
+    }
 
     // Collect output
     let stdout = '';
@@ -219,9 +228,15 @@ export async function executePythonInSandbox(
         });
       }),
       new Promise<ExecutionResult>((resolve) => {
-        timeoutHandle = setTimeout(() => {
-          // Use SIGKILL (uncatchable) to terminate
-          pythonProcess.kill('SIGKILL');
+        timeoutHandle = setTimeout(async () => {
+          // Use ProcessManager for proper cross-platform process tree killing
+          // This fixes orphan processes on Windows where SIGKILL doesn't kill children
+          if (pythonProcess.pid) {
+            await processManager.kill(pythonProcess.pid, { force: true });
+          } else {
+            // Fallback to direct kill if PID not available
+            pythonProcess.kill('SIGKILL');
+          }
 
           // Broadcast timeout to streaming clients
           if (streamingProxy) {
